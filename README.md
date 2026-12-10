@@ -23,3 +23,5 @@ MODE1 : 54+1 multiplier , 392.3 claps ,  83.33MHz 37.54m um2   100MHz 37.99m um2
 signoff 100MHz 133.33MHz 142.86MHz 153,85MHz 392,125 FPS
 
 We need to check if everything is right.First, check claps remains 393(near).Second, check scripts of icc is correct while teacher didn't give us examples.
+
+AI says the approximate breakdown may be 6.2ns which means nearly 420000 FPS
