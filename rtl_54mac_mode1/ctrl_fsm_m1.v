@@ -106,9 +106,11 @@ module ctrl_fsm_m1 (
     assign in_ready = (state == S_RUN_IMG) ? conv_in_ready : 1'b1;
 
     wire hs_in   = in_valid && in_ready;
-    wire hs_conv = (state == S_LOAD_CONV) && hs_in && (in_type == TYPE_CONV_W);
-    wire hs_wfc  = (state == S_LOAD_WFC)  && hs_in && (in_type == TYPE_FC_W);
-    wire hs_bfc  = (state == S_LOAD_BFC)  && hs_in && (in_type == TYPE_FC_W);
+    // During all three weight-load states, in_ready is unconditionally 1'b1;
+    // gating directly with in_valid breaks the spurious c2_row_busy -> out_ctrl[1] path!
+    wire hs_conv = (state == S_LOAD_CONV) && in_valid && (in_type == TYPE_CONV_W);
+    wire hs_wfc  = (state == S_LOAD_WFC)  && in_valid && (in_type == TYPE_FC_W);
+    wire hs_bfc  = (state == S_LOAD_BFC)  && in_valid && (in_type == TYPE_FC_W);
 
     assign img_mode_ready = (state == S_RUN_IMG) ||
                             ((state == S_LOAD_BFC) && (w_cnt == 8'd4) && hs_bfc);

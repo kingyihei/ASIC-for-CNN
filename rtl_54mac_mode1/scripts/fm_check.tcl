@@ -36,9 +36,11 @@ set_top r:/WORK/$DESIGN_NAME
 # --- Implementation Design (DC Mapped or ICC Post-Route Netlist) ---
 read_db -i $SS_LIB
 if {$check_postroute} {
+    set fm_rpt_dir $ICC_RPT_DIR
     set impl_v [file join $ICC_RPT_DIR cnn_top_postroute.v]
     puts "INFO: Verifying RTL vs ICC Post-Route Netlist -> $impl_v"
 } else {
+    set fm_rpt_dir $DC_OUT_DIR
     set impl_v [file join $DC_OUT_DIR cnn_top_mapped.v]
     puts "INFO: Verifying RTL vs DC Mapped Netlist -> $impl_v"
 }
@@ -50,16 +52,17 @@ set_top i:/WORK/$DESIGN_NAME
 
 # Match & Verify
 match
-report_unmatched_points > [file join $DC_OUT_DIR fm_unmatched.rpt]
+report_unmatched_points > [file join $fm_rpt_dir fm_unmatched.rpt]
 set ok [verify]
-report_passing_points   > [file join $DC_OUT_DIR fm_passing.rpt]
-report_failing_points   > [file join $DC_OUT_DIR fm_failing.rpt]
+report_passing_points   > [file join $fm_rpt_dir fm_passing.rpt]
+report_failing_points   > [file join $fm_rpt_dir fm_failing.rpt]
 
 if {$ok} {
     puts "======================================================================"
     puts " FORMALITY PASS: 100% EQUIVALENT (ICG Clock Gating Verified!)"
     puts "======================================================================"
+    exit 0
 } else {
-    puts "ERROR: Formality verification FAILED! Check $DC_OUT_DIR/fm_failing.rpt"
+    puts "ERROR: Formality verification FAILED! Check $fm_rpt_dir/fm_failing.rpt"
+    exit 1
 }
-exit

@@ -3,10 +3,12 @@
 # run_vcs_sim.sh — Unified VCS Verification + SAIF Activity Dump (rtl_54mac_mode1)
 #
 # Modes:
-#   bash scripts/run_vcs_sim.sh rtl        [CLK_NS]
-#   bash scripts/run_vcs_sim.sh gate       [CLK_NS]   (DC mapped netlist, 0-delay)
-#   bash scripts/run_vcs_sim.sh saif       [CLK_NS]   (DC netlist + 20-frame SAIF)
-#   bash scripts/run_vcs_sim.sh postroute  [CLK_NS]   (ICC post-route netlist + SDF)
+#   bash scripts/run_vcs_sim.sh rtl            [CLK_NS]
+#   bash scripts/run_vcs_sim.sh gate           [CLK_NS]  (DC mapped netlist, 0-delay)
+#   bash scripts/run_vcs_sim.sh saif           [CLK_NS]  (DC netlist + 20-frame SAIF)
+#   bash scripts/run_vcs_sim.sh postroute      [CLK_NS]  (ICC post-route + SS MAX SDF)
+#   bash scripts/run_vcs_sim.sh postroute_min  [CLK_NS]  (ICC post-route + FF MIN SDF Hold)
+#   bash scripts/run_vcs_sim.sh postroute_all  [CLK_NS]  (Runs BOTH SS MAX + FF MIN SDF!)
 #
 # Optional env overrides:
 #   MAX_FRAMES=100   FAST_ONLY=0   SAIF=1   PDK_ROOT=...
@@ -90,8 +92,24 @@ case "${MODE}" in
         VCS_FLAGS+=(+neg_tchk -negdelay -sdf "max:tb_cnn_top.dut:${SDF_FILE}")
         SRC_FILES=("${POST_STD_V}" "${NETLIST}" "${TB_FILE}")
         ;;
+    postroute_min)
+        NETLIST="${ICC_DIR}/cnn_top_postroute.v"
+        SDF_FILE="${ICC_DIR}/cnn_top_postroute.sdf"
+        [[ -f "${NETLIST}" ]]  || { echo "ERROR: Missing ${NETLIST}"; exit 1; }
+        [[ -f "${SDF_FILE}" ]] || { echo "ERROR: Missing ${SDF_FILE}"; exit 1; }
+        NEG_VERILOG="${PDK}/verilog/scc018ug_uhd_rvt_neg.v"
+        [[ -f "${NEG_VERILOG}" ]] && POST_STD_V="${NEG_VERILOG}" || POST_STD_V="${STD_VERILOG}"
+        VCS_FLAGS+=(+neg_tchk -negdelay -sdf "min:tb_cnn_top.dut:${SDF_FILE}")
+        SRC_FILES=("${POST_STD_V}" "${NETLIST}" "${TB_FILE}")
+        ;;
+    postroute_all)
+        echo "=== Running BOTH Post-Route SS (MAX) and FF (MIN) SDF Simulations ==="
+        bash "${SCRIPT_DIR}/run_vcs_sim.sh" postroute     "${CLK_RAW}"
+        bash "${SCRIPT_DIR}/run_vcs_sim.sh" postroute_min "${CLK_RAW}"
+        exit 0
+        ;;
     *)
-        echo "Usage: bash scripts/run_vcs_sim.sh {rtl|gate|saif|postroute} [CLOCK_NS]"
+        echo "Usage: bash scripts/run_vcs_sim.sh {rtl|gate|saif|postroute|postroute_min|postroute_all} [CLOCK_NS]"
         exit 1
         ;;
 esac
@@ -110,8 +128,8 @@ echo "======================================================================"
 
 cd "${SIM_WORK}"
 vcs "${VCS_FLAGS[@]}" -o simv "${SRC_FILES[@]}" -l "${LOG_DIR}/vcs_compile_${MODE}_${CLK_TAG}ns.log"
-if [[ "${MODE}" == "postroute" ]]; then
-    echo "=== SDF Back-Annotation Summary ==="
+if [[ "${MODE}" == "postroute" || "${MODE}" == "postroute_min" ]]; then
+    echo "=== SDF Back-Annotation Summary (${MODE}) ==="
     grep -E "SDF file:|Total errors:|Total warnings:" "${LOG_DIR}/vcs_compile_${MODE}_${CLK_TAG}ns.log" | tail -n 6 || true
 fi
 ./simv "${SIM_ARGS[@]}" -l "${LOG_DIR}/vcs_run_${MODE}_${CLK_TAG}ns.log"

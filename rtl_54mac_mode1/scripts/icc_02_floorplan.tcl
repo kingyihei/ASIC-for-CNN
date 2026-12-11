@@ -101,18 +101,21 @@ if {[llength $pdk(tap)] > 0} {
     }
 }
 
-# --- 3. Power/Ground Rings (M5 Vertical, M6 Horizontal) ---
+# --- 3. Power/Ground Rings (M5 Vertical, M6 Horizontal; fits cleanly in 10um max-core margin) ---
 connect_uhd_pg_nets
 
+set ring_w [expr {$core_margin >= 13.0 ? 4.0 : 3.0}]
+puts "INFO: Creating PG Rings (width=${ring_w}um, offset=2.0um, margin=${core_margin}um)"
 create_rectangular_rings \
     -nets {VDD VSS} \
-    -left_offset   2.0 -left_segment_layer   METAL5 -left_segment_width   3.0 \
-    -right_offset  2.0 -right_segment_layer  METAL5 -right_segment_width  3.0 \
-    -bottom_offset 2.0 -bottom_segment_layer METAL6 -bottom_segment_width 3.0 \
-    -top_offset    2.0 -top_segment_layer    METAL6 -top_segment_width    3.0
+    -left_offset   2.0 -left_segment_layer   METAL5 -left_segment_width   $ring_w \
+    -right_offset  2.0 -right_segment_layer  METAL5 -right_segment_width  $ring_w \
+    -bottom_offset 2.0 -bottom_segment_layer METAL6 -bottom_segment_width $ring_w \
+    -top_offset    2.0 -top_segment_layer    METAL6 -top_segment_width    $ring_w
 
-# --- 4. Core Power Straps ---
+# --- 4. Core Power Straps (2.0 um width, 60 um step -> verified 0 DRC/PG & open M5/M6 tracks!) ---
 set strap_step 60.0
+set strap_w    2.0
 set v_start    [expr {$cx0 + 30.0}]
 set h_start    [expr {$cy0 + 30.0}]
 set n_v        [expr {int(($core_w - 40.0) / $strap_step)}]
@@ -120,23 +123,24 @@ set n_h        [expr {int(($core_h - 40.0) / $strap_step)}]
 if {$n_v < 2} { set n_v 2 }
 if {$n_h < 2} { set n_h 2 }
 
-puts "INFO: Creating PG Straps: $n_v vertical (METAL5) + $n_h horizontal (METAL6), step=${strap_step}um"
+puts "INFO: Creating PG Straps: $n_v vertical (METAL5) + $n_h horizontal (METAL6), width=${strap_w}um, step=${strap_step}um"
 create_power_straps \
     -direction vertical \
     -start_at $v_start -num_groups $n_v -step $strap_step \
-    -nets {VDD VSS} -layer METAL5 -width 2.0 \
+    -nets {VDD VSS} -layer METAL5 -width $strap_w \
     -pitch_within_group 4.0 -configure groups_and_step
 
 create_power_straps \
     -direction horizontal \
     -start_at $h_start -num_groups $n_h -step $strap_step \
-    -nets {VDD VSS} -layer METAL6 -width 2.0 \
+    -nets {VDD VSS} -layer METAL6 -width $strap_w \
     -pitch_within_group 4.0 -configure groups_and_step
 
 # --- 5. Connect Standard-Cell Horizontal M1 Power Rails ---
 preroute_standard_cells \
     -nets {VDD VSS} \
     -connect horizontal \
+    -fill_empty_rows \
     -port_filter_mode off \
     -cell_master_filter_mode off \
     -cell_instance_filter_mode off \

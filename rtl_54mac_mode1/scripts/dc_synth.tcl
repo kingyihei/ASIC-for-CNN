@@ -55,34 +55,43 @@ set_clock_uncertainty -setup $clk_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $clk_uncert_hold  [get_clocks clk]
 set_clock_transition  0.3 [get_clocks clk]
 
-# Tight I/O Setup + Hold + realistic multi-group shared-bus slew & shuttle output load
+# Tight I/O Setup + Hold aligned with TA mydesign.sdc (`0.2 * $T`) + realistic slew & load
+set io_max_dly [expr {round($io_delay_ratio * $clock_ns * 1000.0) / 1000.0}]
 set data_inputs [remove_from_collection [all_inputs] [get_ports {clk rst_n}]]
-set_input_delay  -max 2.0 -clock clk $data_inputs
-set_input_delay  -min 0.2 -clock clk $data_inputs
+set_input_delay  -max $io_max_dly -clock clk $data_inputs
+set_input_delay  -min 0.2         -clock clk $data_inputs
 set_input_transition  0.5 $data_inputs
 set_input_transition  0.5 [get_ports rst_n]
 
-set_output_delay -max 2.0 -clock clk [all_outputs]
-set_output_delay -min 0.0 -clock clk [all_outputs]
+set_output_delay -max $io_max_dly -clock clk [all_outputs]
+set_output_delay -min 0.0         -clock clk [all_outputs]
 set_load         $out_load [all_outputs]
 
 # Asynchronous active-low external reset (ideal in DC; DRC-buffered in ICC place_opt!)
 set_ideal_network [get_ports rst_n]
 set_false_path -from [get_ports rst_n]
 
-# Explicit full-design DRC rules (2x stricter than teacher's 3.0ns max_transition; matches max_fanout 64!)
-set_max_transition 1.5 [current_design]
-set_max_fanout     64  [current_design]
+# Explicit full-design DRC rules (2.0 ns default: 1.5x stricter than TA 3.0 ns; matches max_fanout 64)
+set_max_transition $max_trans [current_design]
+set_max_fanout     64         [current_design]
 
-# Drive maximum area recovery & area-first DesignWare datapath selection in DC
+# Prioritize full near-critical clk path band (u_mac + u_post) while keeping area recovery active
+catch { group_path -name clk -critical_range 0.50 -weight 2 }
+
+# Area recovery + timing-driven DesignWare datapath selection (default DP_OPT=auto avoids
+# forcing slow 34-level ripple-carry adders on u_mac/u_post while set_max_area 0 compresses non-critical paths!)
 set_max_area 0
 set_fix_multiple_port_nets -all -buffer_constants
 catch { set_app_var compile_enable_register_merging true }
 catch { set_app_var compile_seqmap_propagate_high_effort true }
-if {[catch { set_dp_smartgen_options -optimize_for area } dp_err]} {
-    puts "WARNING: set_dp_smartgen_options -optimize_for area notice: $dp_err"
+if {$dp_opt eq "area" || $dp_opt eq "speed"} {
+    if {[catch { set_dp_smartgen_options -optimize_for $dp_opt } dp_err]} {
+        puts "WARNING: set_dp_smartgen_options -optimize_for $dp_opt notice: $dp_err"
+    } else {
+        puts "INFO: Enabled DesignWare datapath mode: -optimize_for $dp_opt"
+    }
 } else {
-    puts "INFO: Enabled DesignWare datapath area-first mode (set_dp_smartgen_options -optimize_for area)"
+    puts "INFO: Using DC default timing-driven DesignWare datapath selection (DP_OPT=$dp_opt)"
 }
 
 check_design > [file join $DC_OUT_DIR check_design_pre.rpt]
@@ -113,9 +122,9 @@ if {$use_icg} {
         -minimum_bitwidth 12 \
         -max_fanout $icg_fanout
 
-    # Modest DC-only ICG EN setup guardband (+0.10 ns on top of unified 0.60/0.36 ns
-    # clock uncertainty -> total 0.70/0.36 ns; cleared to 0.0/0.0 in ICC post-CTS!)
-    set_clock_gating_check -setup 0.10 -hold 0.0 [current_design]
+    # Modest DC-only ICG EN setup guardband (+0.05 ns on top of unified 0.60/0.36 ns
+    # clock uncertainty -> total 0.65/0.36 ns; removed in ICC post-CTS!)
+    set_clock_gating_check -setup 0.05 -hold 0.0 [current_design]
 
     # Pass 1: High-effort area + ICG synthesis (flatten 6 mac9 blocks for optimal CSA sharing)
     catch { set_ungroup [get_cells u_mac/u_eng_*] true }

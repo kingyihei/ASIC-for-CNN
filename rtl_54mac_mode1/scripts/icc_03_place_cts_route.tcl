@@ -44,15 +44,21 @@ foreach tc [concat $pdk(tie_hi) $pdk(tie_lo)] {
     }
 }
 
+# Align with TA opt_ctrl.tcl: 5% early clock derate on Setup + I/O path groups
+set_timing_derate -max -early 0.95
+group_path -name INPUTS  -from [all_inputs]
+group_path -name OUTPUTS -to   [all_outputs]
+group_path -name COMBO   -from [all_inputs] -to [all_outputs]
+
 # =============================================================================
 # Phase 3A: Congestion-Aware & Area-Recovery Placement
 # =============================================================================
-puts "=== (Phase 3A) Placement (place_opt, max_density=$max_density) ==="
+puts "=== (Phase 3A) Placement (place_opt -effort $opt_effort, max_density=$max_density) ==="
 # Remove DC's ideal-network marker on rst_n so ICC builds a clean DRC-compliant reset tree!
 catch { remove_ideal_network [get_ports rst_n] }
 set_app_var placer_max_cell_density_threshold $max_density
 
-place_opt -effort medium -congestion -area_recovery
+place_opt -effort $opt_effort -congestion -area_recovery
 connect_uhd_pg_nets
 
 redirect -file [file join $ICC_RPT_DIR 03a_place_qor.rpt]        { report_qor }
@@ -78,10 +84,10 @@ if {[llength $pdk(clk_refs)] > 0} {
     puts "WARNING: No CLKBUF/CLKIN cells auto-discovered; letting ICC choose default clock cells."
 }
 
-# Allow ICC to size & relocate ICG cells during CTS for tight skew balance!
+# Allow ICC to size & relocate ICG cells during CTS for tight high-freq skew balance!
 set_clock_tree_options \
-    -target_skew     0.15 \
-    -max_transition  0.35 \
+    -target_skew     0.10 \
+    -max_transition  0.28 \
     -max_fanout      32 \
     -gate_sizing     true \
     -gate_relocation true \
@@ -113,13 +119,14 @@ route_zrt_group -all_clock_nets -reuse_existing_global_route true
 
 # Step 2: Switch to real propagated clocks; apply post-CTS uncertainty (defaults to 0.60/0.36,
 # or override via POST_CTS_UNCERT_SETUP=0.25 POST_CTS_UNCERT_HOLD=0.11 if approved!)
-# and clear DC's extra 0.10 ns ICG guardband before post-CTS psyn + hold fixing!
+# and cleanly remove DC's extra 0.10 ns ICG guardband before post-CTS psyn + hold fixing!
 set_propagated_clock [all_clocks]
 set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
+set_app_var timing_remove_clock_reconvergence_pessimism true
 catch {
-    set_clock_gating_check -setup 0.0 -hold 0.0 [current_design]
-    puts "INFO: Cleared extra DC ICG guardband post-CTS (Post-CTS uncertainty = ${post_cts_uncert_setup}/${post_cts_uncert_hold} ns)"
+    remove_clock_gating_check [current_design]
+    puts "INFO: Removed extra DC ICG guardband post-CTS (Post-CTS uncertainty = ${post_cts_uncert_setup}/${post_cts_uncert_hold} ns, CRPR=ON)"
 }
 
 set_fix_hold [all_clocks]
@@ -163,37 +170,71 @@ if {[llength $pdk(antenna)] > 0} {
 
 route_zrt_auto
 
-set_fix_hold [all_clocks]
-route_opt -incremental -effort medium
+# CRPR + TA 5% setup early derate; optional SI delta delay (default USE_SI=0 per TA)
+set_app_var timing_remove_clock_reconvergence_pessimism true
+set_timing_derate -max -early 0.95
+if {$use_si} {
+    set_si_options -delta_delay true -static_noise false
+    puts "INFO: SI crosstalk delta delay ENABLED (USE_SI=1)"
+} else {
+    set_si_options -delta_delay false -static_noise false
+    puts "INFO: SI crosstalk delta delay disabled (default USE_SI=0 per TA)"
+}
+extract_rc -coupling_cap
 
-# Insert Decap + Standard-Cell Fillers (widest to narrowest)
-set all_fillers [concat $pdk(decap) $pdk(filler)]
-if {[llength $all_fillers] > 0} {
-    puts "INFO: Inserting Fillers/Decaps: $all_fillers"
+set_fix_hold [all_clocks]
+if {$use_si} {
+    route_opt -incremental -effort $opt_effort -xtalk_reduction
+} else {
+    route_opt -incremental -effort $opt_effort
+}
+
+# Insert Decap (-cell_with_metal ONLY) and Standard-Cell Fillers safely separated
+if {[llength $pdk(decap)] > 0} {
+    puts "INFO: Inserting Metal Decap cells: $pdk(decap)"
+    catch {
+        insert_stdcell_filler \
+            -cell_with_metal $pdk(decap) \
+            -connect_to_power VDD \
+            -connect_to_ground VSS
+    } d_err
+}
+if {[llength $pdk(filler)] > 0} {
+    puts "INFO: Inserting Standard-Cell Fillers: $pdk(filler)"
     if {[catch {
         insert_stdcell_filler \
-            -cell_with_metal $all_fillers \
+            -cell_with_metal $pdk(filler) \
             -connect_to_power VDD \
             -connect_to_ground VSS
     } f_err1]} {
-        puts "INFO: -cell_with_metal notice ($f_err1); trying -cell_without_metal fallback..."
         catch {
             insert_stdcell_filler \
-                -cell_without_metal $all_fillers \
+                -cell_without_metal $pdk(filler) \
                 -connect_to_power VDD \
                 -connect_to_ground VSS
         } f_err2
-        puts "INFO: -cell_without_metal result: $f_err2"
+        puts "INFO: Pure non-metal filler fallback result: $f_err2"
     }
 }
 
 connect_uhd_pg_nets
+catch {
+    preroute_standard_cells \
+        -nets {VDD VSS} \
+        -connect horizontal \
+        -fill_empty_rows \
+        -extend_for_multiple_connections \
+        -extension_gap 16 \
+        -do_not_route_over_macros
+}
+connect_uhd_pg_nets
 catch { route_zrt_detail -incremental true -initial_drc_from_input true }
 
 # =============================================================================
-# Phase 3D: RC Extraction, Post-Route Signoff STA, DRC/LVS & Exports
+# Phase 3D: Verilog Naming -> RC Extraction (w/ SI) -> Signoff STA & Exports
 # =============================================================================
-puts "=== (Phase 3D) Post-Route Extraction, Signoff STA & Exports ==="
+puts "=== (Phase 3D) Verilog Naming, SI-Aware Extraction, Signoff STA & Exports ==="
+change_names -rules verilog -hierarchy
 extract_rc -coupling_cap
 
 if {$saif_file ne "" && [file exists $saif_file]} {
@@ -206,16 +247,37 @@ if {$saif_file ne "" && [file exists $saif_file]} {
 }
 
 redirect -file [file join $ICC_RPT_DIR 05_postroute_qor.rpt]        { report_qor }
-redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_max.rpt] { report_timing -delay_type max -max_paths 25 -capacitance -transition_time -nets }
-redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_min.rpt] { report_timing -delay_type min -max_paths 25 -capacitance -transition_time -nets }
+if {$use_si} {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_max.rpt] { report_timing -delay_type max -crosstalk_delta -max_paths 25 -capacitance -transition_time -nets }
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_min.rpt] { report_timing -delay_type min -crosstalk_delta -max_paths 25 -capacitance -transition_time -nets }
+} else {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_max.rpt] { report_timing -delay_type max -max_paths 25 -capacitance -transition_time -nets }
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_min.rpt] { report_timing -delay_type min -max_paths 25 -capacitance -transition_time -nets }
+}
 redirect -file [file join $ICC_RPT_DIR 05_postroute_violators.rpt]  { report_constraint -all_violators }
+redirect -file [file join $ICC_RPT_DIR 05_postroute_mpw.rpt]        { report_min_pulse_width -all_violators }
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_check_timing.rpt] { check_timing }
+}
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_clock_skew.rpt] {
+        report_clock_timing -type skew
+        report_clock_timing -type latency
+    }
+}
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_derate.rpt] {
+        report_timing -delay_type max -derate -path_type full_clock_expanded -max_paths 5
+    }
+}
 redirect -file [file join $ICC_RPT_DIR 05_postroute_area.rpt]       { report_area -hierarchy }
 redirect -file [file join $ICC_RPT_DIR 05_postroute_power.rpt]      { report_power -hierarchy }
 redirect -file [file join $ICC_RPT_DIR 05_drc_zrt.rpt]              { verify_zrt_route -antenna true }
 redirect -file [file join $ICC_RPT_DIR 05_lvs.rpt]                  { verify_lvs -ignore_floating_port -ignore_min_area }
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_lvs_strict.rpt]       { verify_lvs -ignore_floating_port }
+}
 redirect -file [file join $ICC_RPT_DIR 05_pg_verify.rpt]            { verify_pg_nets }
-
-change_names -rules verilog -hierarchy
 
 write_verilog -no_physical_only_cells \
     [file join $ICC_RPT_DIR cnn_top_postroute.v]

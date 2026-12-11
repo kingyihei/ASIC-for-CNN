@@ -52,17 +52,29 @@ def parse_power_mw(text: str):
 
 
 def parse_qor(text: str):
-    setup_slack = find_float(r"Critical Path Slack:\s*([-\d.]+)", text)
-    if setup_slack is None:
-        wns = find_float(r"Design\s+WNS:\s*([-\d.]+)", text)
-        setup_slack = (-abs(wns) if (wns is not None and wns > 0) else wns)
-    setup_viol = find_int(r"No\. of Violating Paths:\s*(\d+)", text)
+    # With multiple path groups (INPUTS/OUTPUTS/COMBO/clk), take the WORST (minimum)
+    # Critical Path Slack across all groups, and reconcile against overall Design WNS!
+    all_slacks = [float(x) for x in re.findall(r"Critical Path Slack:\s*([-\d.]+)", text)]
+    setup_slack = min(all_slacks) if all_slacks else None
+    wns = find_float(r"Design\s+WNS:\s*([-\d.]+)", text)
+    if wns is not None and wns > 0:
+        setup_slack = -abs(wns) if setup_slack is None else min(setup_slack, -abs(wns))
+    elif setup_slack is None and wns is not None:
+        setup_slack = wns
+
+    setup_viol = find_int(r"Design\s+WNS:.*?Number of Violating Paths:\s*(\d+)", text)
     if setup_viol is None:
-        setup_viol = find_int(r"Design\s+WNS:.*?Number of Violating Paths:\s*(\d+)", text)
+        setup_viol = find_int(r"No\. of Violating Paths:\s*(\d+)", text)
+
     hold_wns = find_float(r"Design\s+\(Hold\)\s+WNS:\s*([-\d.]+)", text)
     if hold_wns is None:
         hold_wns = find_float(r"Hold\s+WNS:\s*([-\d.]+)", text)
+    all_hold = [float(x) for x in re.findall(r"Worst Hold Violation:\s*([-\d.]+)", text)]
     hold_slack = (-abs(hold_wns) if (hold_wns is not None and hold_wns > 0) else hold_wns)
+    if all_hold:
+        min_h = min(all_hold)
+        hold_slack = min_h if hold_slack is None else min(hold_slack, min_h)
+
     hold_viol = find_int(r"Design\s+\(Hold\).*?Number of Violating Paths:\s*(\d+)", text)
     cell_area = find_float(r"Cell Area:\s*([\d.]+)", text)
     return setup_slack, setup_viol, hold_slack, hold_viol, cell_area

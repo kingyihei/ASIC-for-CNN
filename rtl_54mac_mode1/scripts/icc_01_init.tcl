@@ -44,6 +44,34 @@ catch { remove_unconnected_ports -blast_buses [get_cells -hierarchical *] }
 read_sdc $sdc_file
 set_fix_multiple_port_nets -all -buffer_constants
 
+# Support over-constrained DC -> target ICC flow seamlessly (e.g. DC_CLK_NS=5.8 CLOCK_NS=6.35)
+# and honor CLK_UNCERT_SETUP / CLK_UNCERT_HOLD / IO_DELAY_RATIO / MAX_TRANS overrides!
+if {abs($dc_clk_ns - $clock_ns) > 1e-4} {
+    puts "INFO: Over-constrained DC flow: loading ${dc_clk_tag}ns netlist -> re-targeting ICC to ${clk_tag}ns!"
+    set io_max_dly [expr {round($io_delay_ratio * $clock_ns * 1000.0) / 1000.0}]
+    create_clock -name clk -period $clock_ns [get_ports clk]
+    set_dont_touch_network [get_clocks clk]
+    set_clock_transition 0.3 [get_clocks clk]
+    set data_inputs [remove_from_collection [all_inputs] [get_ports {clk rst_n}]]
+    set_input_delay  -max $io_max_dly -clock clk $data_inputs
+    set_input_delay  -min 0.2         -clock clk $data_inputs
+    set_output_delay -max $io_max_dly -clock clk [all_outputs]
+    set_output_delay -min 0.0         -clock clk [all_outputs]
+}
+set_clock_uncertainty -setup $clk_uncert_setup [get_clocks clk]
+set_clock_uncertainty -hold  $clk_uncert_hold  [get_clocks clk]
+set_max_transition $max_trans [current_design]
+
+# Align with TA opt_ctrl.tcl: 5% early clock derate on Setup + I/O path groups
+set_timing_derate -max -early 0.95
+group_path -name INPUTS  -from [all_inputs]
+group_path -name OUTPUTS -to   [all_outputs]
+group_path -name COMBO   -from [all_inputs] -to [all_outputs]
+
+# Align with TA 1_data_setup.tcl: explicit VDD/VSS power nets + top PG ports
+catch { create_net -power VDD }
+catch { create_net -ground VSS }
+catch { derive_pg_connection -cells [get_flat_cells *] -power_net VDD -power_pin VDD -ground_net VSS -ground_pin VSS -create_ports top }
 connect_uhd_pg_nets
 
 array set pdk [discover_pdk_cells $MW_REF]

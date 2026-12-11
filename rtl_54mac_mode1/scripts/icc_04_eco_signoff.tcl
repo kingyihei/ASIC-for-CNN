@@ -69,7 +69,20 @@ connect_uhd_pg_nets
 set_propagated_clock [all_clocks]
 set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
-catch { set_clock_gating_check -setup 0.0 -hold 0.0 [current_design] }
+set_max_transition $max_trans [current_design]
+set_app_var timing_remove_clock_reconvergence_pessimism true
+set_timing_derate -max -early 0.95
+group_path -name INPUTS  -from [all_inputs]
+group_path -name OUTPUTS -to   [all_outputs]
+group_path -name COMBO   -from [all_inputs] -to [all_outputs]
+if {$use_si} {
+    set_si_options -delta_delay true -static_noise false
+    puts "INFO: SI crosstalk delta delay ENABLED (USE_SI=1)"
+} else {
+    set_si_options -delta_delay false -static_noise false
+    puts "INFO: SI crosstalk delta delay disabled (default USE_SI=0 per TA)"
+}
+catch { remove_clock_gating_check [current_design] }
 set_fix_hold [all_clocks]
 
 set_route_zrt_common_options -connect_floating_shapes true
@@ -81,21 +94,29 @@ if {[llength $pdk(antenna)] > 0} {
         -diode_libcell_names [list $ant_cell]
 }
 
-# Targeted ECO Pass 1: Apply temporary +$eco_margin ns setup margin during focal_opt/route_opt
-# so coupling-cap / Arnoldi delta delay never pulls final signoff slack below +0.000 ns!
-puts "=== (ECO Step 2) Over-constrained focal_opt Setup (+${eco_margin}ns) + Hold + DRC closure ==="
+# Targeted ECO Pass 1: Over-constrained focal_opt + route_opt (+$eco_margin ns margin)
+puts "=== (ECO Step 2) Post-Route ECO Setup (+${eco_margin}ns) + Hold + DRC closure ==="
 set eco_setup_uncert [expr {$post_cts_uncert_setup + $eco_margin}]
 set_clock_uncertainty -setup $eco_setup_uncert [get_clocks clk]
 extract_rc -coupling_cap
+if {$use_si} {
+    catch { route_opt -incremental -effort high -xtalk_reduction }
+    route_zrt_detail -incremental true -initial_drc_from_input true
+    extract_rc -coupling_cap
+}
 catch { focal_opt -drc_nets all -effort high }
 catch { focal_opt -setup_endpoints all -effort high }
 catch { focal_opt -hold_endpoints  all -effort high }
-
-# Clean incremental detail route + xtalk reduction + full ECO polish
-puts "=== (ECO Step 3) Incremental Zroute, xtalk reduction & full Setup/Hold/DRC polish ==="
 route_zrt_detail -incremental true -initial_drc_from_input true
+
+# Targeted ECO Pass 2: Incremental polish
+puts "=== (ECO Step 3) Incremental Zroute & Setup/Hold/DRC polish ==="
 extract_rc -coupling_cap
-catch { route_opt -incremental -effort high -xtalk_reduction }
+if {$use_si} {
+    catch { route_opt -incremental -effort high -xtalk_reduction -size_only }
+} else {
+    catch { route_opt -incremental -effort high -size_only }
+}
 catch { focal_opt -drc_nets all -effort high }
 catch { focal_opt -setup_endpoints all -effort high }
 catch { focal_opt -hold_endpoints  all -effort high }
@@ -105,29 +126,52 @@ route_zrt_detail -incremental true -initial_drc_from_input true
 set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
 
-# Re-insert standard-cell fillers & final DRC cleanup
-puts "=== (ECO Step 4) Re-inserting Fillers & final DRC cleanup ==="
-set all_fillers [concat $pdk(decap) $pdk(filler)]
-if {[llength $all_fillers] > 0} {
+# Backup pre-ECO QoR report once so ECO gain stays auditable
+if {[file exists [file join $ICC_RPT_DIR 05_postroute_qor.rpt]] && ![file exists [file join $ICC_RPT_DIR 05_pre_eco_qor.rpt]]} {
+    catch { file copy -force [file join $ICC_RPT_DIR 05_postroute_qor.rpt] [file join $ICC_RPT_DIR 05_pre_eco_qor.rpt] }
+}
+
+# Re-insert Decap (-cell_with_metal ONLY) and Standard-Cell Fillers safely separated
+puts "=== (ECO Step 4) Re-inserting Decaps/Fillers, PG Rails & final DRC cleanup ==="
+if {[llength $pdk(decap)] > 0} {
+    catch {
+        insert_stdcell_filler \
+            -cell_with_metal $pdk(decap) \
+            -connect_to_power VDD \
+            -connect_to_ground VSS
+    }
+}
+if {[llength $pdk(filler)] > 0} {
     if {[catch {
         insert_stdcell_filler \
-            -cell_with_metal $all_fillers \
+            -cell_with_metal $pdk(filler) \
             -connect_to_power VDD \
             -connect_to_ground VSS
     } f_err1]} {
         catch {
             insert_stdcell_filler \
-                -cell_without_metal $all_fillers \
+                -cell_without_metal $pdk(filler) \
                 -connect_to_power VDD \
                 -connect_to_ground VSS
         }
     }
 }
 connect_uhd_pg_nets
+catch {
+    preroute_standard_cells \
+        -nets {VDD VSS} \
+        -connect horizontal \
+        -fill_empty_rows \
+        -extend_for_multiple_connections \
+        -extension_gap 16 \
+        -do_not_route_over_macros
+}
+connect_uhd_pg_nets
 catch { route_zrt_detail -incremental true -initial_drc_from_input true }
 
-# Final Signoff RC Extraction, Reports & Exports (overwrites 05_* with ECO-closed signoff!)
-puts "=== (ECO Step 5) Final Post-Route Extraction, Signoff STA & Exports ==="
+# Final Verilog Naming -> SI-Aware RC Extraction -> Signoff STA & Exports
+puts "=== (ECO Step 5) Verilog Naming, SI-Aware Extraction, Signoff STA & Exports ==="
+change_names -rules verilog -hierarchy
 extract_rc -coupling_cap
 
 if {$saif_file ne "" && [file exists $saif_file]} {
@@ -135,16 +179,37 @@ if {$saif_file ne "" && [file exists $saif_file]} {
 }
 
 redirect -file [file join $ICC_RPT_DIR 05_postroute_qor.rpt]        { report_qor }
-redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_max.rpt] { report_timing -delay_type max -max_paths 25 -capacitance -transition_time -nets }
-redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_min.rpt] { report_timing -delay_type min -max_paths 25 -capacitance -transition_time -nets }
+if {$use_si} {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_max.rpt] { report_timing -delay_type max -crosstalk_delta -max_paths 25 -capacitance -transition_time -nets }
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_min.rpt] { report_timing -delay_type min -crosstalk_delta -max_paths 25 -capacitance -transition_time -nets }
+} else {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_max.rpt] { report_timing -delay_type max -max_paths 25 -capacitance -transition_time -nets }
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_min.rpt] { report_timing -delay_type min -max_paths 25 -capacitance -transition_time -nets }
+}
 redirect -file [file join $ICC_RPT_DIR 05_postroute_violators.rpt]  { report_constraint -all_violators }
+redirect -file [file join $ICC_RPT_DIR 05_postroute_mpw.rpt]        { report_min_pulse_width -all_violators }
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_check_timing.rpt] { check_timing }
+}
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_clock_skew.rpt] {
+        report_clock_timing -type skew
+        report_clock_timing -type latency
+    }
+}
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_postroute_timing_derate.rpt] {
+        report_timing -delay_type max -derate -path_type full_clock_expanded -max_paths 5
+    }
+}
 redirect -file [file join $ICC_RPT_DIR 05_postroute_area.rpt]       { report_area -hierarchy }
 redirect -file [file join $ICC_RPT_DIR 05_postroute_power.rpt]      { report_power -hierarchy }
 redirect -file [file join $ICC_RPT_DIR 05_drc_zrt.rpt]              { verify_zrt_route -antenna true }
 redirect -file [file join $ICC_RPT_DIR 05_lvs.rpt]                  { verify_lvs -ignore_floating_port -ignore_min_area }
+catch {
+    redirect -file [file join $ICC_RPT_DIR 05_lvs_strict.rpt]       { verify_lvs -ignore_floating_port }
+}
 redirect -file [file join $ICC_RPT_DIR 05_pg_verify.rpt]            { verify_pg_nets }
-
-change_names -rules verilog -hierarchy
 
 write_verilog -no_physical_only_cells \
     [file join $ICC_RPT_DIR cnn_top_postroute.v]
@@ -178,6 +243,24 @@ write_sdc [file join $ICC_RPT_DIR cnn_top_postroute.sdc]
 write_def -output [file join $ICC_RPT_DIR cnn_top_postroute.def]
 
 save_mw_cel -as $eco_to_cel
+
+# Export GDSII stream-out using official SMIC180 twinwell layer map (same as TA's map!)
+if {[file exists $GDS_MAP]} {
+    set gds_out [file join $ICC_RPT_DIR cnn_top.gds]
+    if {[catch {
+        set_write_stream_options \
+            -map_layer $GDS_MAP \
+            -child_depth 20 \
+            -flatten_via \
+            -output_pin {text geometry}
+        write_stream -format gds -cells [list $eco_to_cel] $gds_out
+    } gds_err]} {
+        puts "WARNING: GDSII write_stream notice: $gds_err"
+    } else {
+        puts "INFO: Exported signoff GDSII layout -> $gds_out"
+    }
+}
+
 close_mw_cel
 close_mw_lib
 
