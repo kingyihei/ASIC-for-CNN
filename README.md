@@ -25,3 +25,7 @@ signoff 100MHz 133.33MHz 142.86MHz 153,85MHz 392,125 FPS
 We need to check if everything is right.First, check claps remains 393(near).Second, check scripts of icc is correct while teacher didn't give us examples.
 
 AI says the approximate breakdown may be 6.2ns which means nearly 420000 FPS
+
+2026.12.11
+
+Signoff 6.53ns with setup/hold 0.25/0.36(not 0.6/0.36) which means 400,000FPS
