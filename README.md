@@ -29,3 +29,5 @@ AI says the approximate breakdown may be 6.2ns which means nearly 420000 FPS
 2026.12.11
 
 Signoff 6.35ns with setup/hold 0.25/0.36(not 0.6/0.36) which means 400,000FPS
+
+Next week:core area 740 or 760 ; IR drop percentage in SMIC180
