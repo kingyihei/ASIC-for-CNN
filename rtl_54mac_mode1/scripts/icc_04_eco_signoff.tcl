@@ -70,11 +70,13 @@ set_propagated_clock [all_clocks]
 set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
 set_max_transition $max_trans [current_design]
+set_uhd_bc_wc_opcond
 set_app_var timing_remove_clock_reconvergence_pessimism true
 set_timing_derate -max -early 0.95
 group_path -name INPUTS  -from [all_inputs]
 group_path -name OUTPUTS -to   [all_outputs]
 group_path -name COMBO   -from [all_inputs] -to [all_outputs]
+apply_teacher_icc_dont_use
 if {$use_si} {
     set_si_options -delta_delay true -static_noise false
     puts "INFO: SI crosstalk delta delay ENABLED (USE_SI=1)"
@@ -85,7 +87,9 @@ if {$use_si} {
 catch { remove_clock_gating_check [current_design] }
 set_fix_hold [all_clocks]
 
-set_route_zrt_common_options -connect_floating_shapes true
+set_route_zrt_common_options \
+    -connect_floating_shapes true \
+    -post_detail_route_redundant_via_insertion medium
 set_route_zrt_detail_options -antenna true -optimize_wire_via_effort_level medium
 if {[llength $pdk(antenna)] > 0} {
     set ant_cell [lindex $pdk(antenna) 0]
@@ -162,6 +166,7 @@ catch {
         -nets {VDD VSS} \
         -connect horizontal \
         -fill_empty_rows \
+        -remove_floating_pieces \
         -extend_for_multiple_connections \
         -extension_gap 16 \
         -do_not_route_over_macros

@@ -53,14 +53,14 @@ if {abs($dc_clk_ns - $clock_ns) > 1e-4} {
     set_dont_touch_network [get_clocks clk]
     set_clock_transition 0.3 [get_clocks clk]
     set data_inputs [remove_from_collection [all_inputs] [get_ports {clk rst_n}]]
-    set_input_delay  -max $io_max_dly -clock clk $data_inputs
-    set_input_delay  -min 0.2         -clock clk $data_inputs
-    set_output_delay -max $io_max_dly -clock clk [all_outputs]
-    set_output_delay -min 0.0         -clock clk [all_outputs]
+    set_input_delay  $io_max_dly -clock clk $data_inputs
+    set_output_delay $io_max_dly -clock clk [all_outputs]
 }
 set_clock_uncertainty -setup $clk_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $clk_uncert_hold  [get_clocks clk]
 set_max_transition $max_trans [current_design]
+set_load           $out_load  [all_outputs]
+set_uhd_bc_wc_opcond
 
 # Align with TA opt_ctrl.tcl: 5% early clock derate on Setup + I/O path groups
 set_timing_derate -max -early 0.95
@@ -83,6 +83,7 @@ foreach k {clk_refs icg tap endcap tie_hi tie_lo decap filler antenna delay} {
 }
 close $fp
 
+redirect -file [file join $ICC_RPT_DIR 01_check_lib.rpt]    { check_lib }
 redirect -file [file join $ICC_RPT_DIR 01_check_design.rpt] { check_design }
 redirect -file [file join $ICC_RPT_DIR 01_check_timing.rpt] { check_timing }
 redirect -file [file join $ICC_RPT_DIR 01_clocks.rpt]       { report_clock }

@@ -44,11 +44,15 @@ foreach tc [concat $pdk(tie_hi) $pdk(tie_lo)] {
     }
 }
 
-# Align with TA opt_ctrl.tcl: 5% early clock derate on Setup + I/O path groups
+# Align with teacher opt_ctrl.tcl + 3_placement.tcl + 4_cts.tcl:
+# explicit bc_wc opcond, 5% early setup derate, I/O path groups, optional AO*/OA* dont_use
+set_uhd_bc_wc_opcond
 set_timing_derate -max -early 0.95
 group_path -name INPUTS  -from [all_inputs]
 group_path -name OUTPUTS -to   [all_outputs]
 group_path -name COMBO   -from [all_inputs] -to [all_outputs]
+set_separate_process_options -placement false
+apply_teacher_icc_dont_use
 
 # =============================================================================
 # Phase 3A: Congestion-Aware & Area-Recovery Placement
@@ -76,6 +80,8 @@ copy_mw_cel -from 03_placed -to 04_cts
 close_mw_cel
 open_mw_cel 04_cts
 load_uhd_tluplus
+set_uhd_bc_wc_opcond
+apply_teacher_icc_dont_use
 
 if {[llength $pdk(clk_refs)] > 0} {
     puts "INFO: Using SMIC180 UHD clock tree references: $pdk(clk_refs)"
@@ -84,10 +90,10 @@ if {[llength $pdk(clk_refs)] > 0} {
     puts "WARNING: No CLKBUF/CLKIN cells auto-discovered; letting ICC choose default clock cells."
 }
 
-# Allow ICC to size & relocate ICG cells during CTS for tight high-freq skew balance!
+# Balanced ICG-aware CTS (still 2.5x tighter than teacher's 0.5 ns skew without excess CTBuffers!)
 set_clock_tree_options \
-    -target_skew     0.10 \
-    -max_transition  0.28 \
+    -target_skew     0.20 \
+    -max_transition  0.35 \
     -max_fanout      32 \
     -gate_sizing     true \
     -gate_relocation true \
@@ -155,7 +161,11 @@ load_uhd_tluplus
 load_uhd_antenna_rules
 redirect -file [file join $ICC_RPT_DIR 05_antenna_rules.rpt] { report_antenna_rules }
 
-set_route_zrt_common_options -connect_floating_shapes true
+set_uhd_bc_wc_opcond
+apply_teacher_icc_dont_use
+set_route_zrt_common_options \
+    -connect_floating_shapes true \
+    -post_detail_route_redundant_via_insertion medium
 set_route_zrt_detail_options \
     -antenna true \
     -optimize_wire_via_effort_level medium
@@ -223,6 +233,7 @@ catch {
         -nets {VDD VSS} \
         -connect horizontal \
         -fill_empty_rows \
+        -remove_floating_pieces \
         -extend_for_multiple_connections \
         -extension_gap 16 \
         -do_not_route_over_macros

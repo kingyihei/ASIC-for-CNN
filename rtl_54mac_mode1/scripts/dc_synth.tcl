@@ -55,23 +55,21 @@ set_clock_uncertainty -setup $clk_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $clk_uncert_hold  [get_clocks clk]
 set_clock_transition  0.3 [get_clocks clk]
 
-# Tight I/O Setup + Hold aligned with TA mydesign.sdc (`0.2 * $T`) + realistic slew & load
+# I/O delays aligned exactly with teacher mydesign.sdc (`0.2 * $T`)
 set io_max_dly [expr {round($io_delay_ratio * $clock_ns * 1000.0) / 1000.0}]
 set data_inputs [remove_from_collection [all_inputs] [get_ports {clk rst_n}]]
-set_input_delay  -max $io_max_dly -clock clk $data_inputs
-set_input_delay  -min 0.2         -clock clk $data_inputs
+set_input_delay  $io_max_dly -clock clk $data_inputs
 set_input_transition  0.5 $data_inputs
 set_input_transition  0.5 [get_ports rst_n]
 
-set_output_delay -max $io_max_dly -clock clk [all_outputs]
-set_output_delay -min 0.0         -clock clk [all_outputs]
+set_output_delay $io_max_dly -clock clk [all_outputs]
 set_load         $out_load [all_outputs]
 
 # Asynchronous active-low external reset (ideal in DC; DRC-buffered in ICC place_opt!)
 set_ideal_network [get_ports rst_n]
 set_false_path -from [get_ports rst_n]
 
-# Explicit full-design DRC rules (2.0 ns default: 1.5x stricter than TA 3.0 ns; matches max_fanout 64)
+# Design DRC rules aligned with teacher mydesign.sdc (max_transition 3.0, max_fanout 64)
 set_max_transition $max_trans [current_design]
 set_max_fanout     64         [current_design]
 
@@ -122,10 +120,7 @@ if {$use_icg} {
         -minimum_bitwidth 12 \
         -max_fanout $icg_fanout
 
-    # Modest DC-only ICG EN setup guardband (+0.05 ns on top of unified 0.60/0.36 ns
-    # clock uncertainty -> total 0.65/0.36 ns; removed in ICC post-CTS!)
-    set_clock_gating_check -setup 0.05 -hold 0.0 [current_design]
-
+    # Rely on native foundry ICG library timing check (no extra over-constraint beyond teacher flow)
     # Pass 1: High-effort area + ICG synthesis (flatten 6 mac9 blocks for optimal CSA sharing)
     catch { set_ungroup [get_cells u_mac/u_eng_*] true }
     compile_ultra -gate_clock

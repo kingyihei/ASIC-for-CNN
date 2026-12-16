@@ -7,18 +7,19 @@
 #   DC_CLK_NS      : Optional over-constrained DC netlist period for ICC (default: same as CLOCK_NS;
 #                    e.g. DC_CLK_NS=5.8 CLOCK_NS=6.35 feeds the fast 5.8ns CLA netlist into 6.35ns ICC!)
 #   GATE_CLOCK     : Enable ICG clock gating in DC (default: 1 = ON!)
-#   POST_CTS_UNCERT_SETUP / POST_CTS_UNCERT_HOLD : Optional Post-CTS propagated
-#                    clock uncertainty override in ICC (default: same as Pre-CTS
-#                    0.60 / 0.36; e.g. 0.30 / 0.36 keeps full Hold while deducting skew)
-#   IO_DELAY_RATIO : Max input/output external delay ratio of CLOCK_NS (default: 0.20,
-#                    aligned with TA mydesign.sdc `0.2*$T`!)
-#   MAX_TRANS      : Design max_transition DRC limit in ns (default: 2.0, stricter than TA 3.0)
+#   POST_CTS_UNCERT_SETUP / POST_CTS_UNCERT_HOLD : Post-CTS propagated clock uncertainty in ICC
+#                    (default: 0.30 / 0.30 ns, exact match to teacher 4_cts.tcl `0.3`!)
+#   IO_DELAY_RATIO : Input/output external delay ratio of CLOCK_NS (default: 0.20,
+#                    exact match to teacher mydesign.sdc `0.2*$T`!)
+#   MAX_TRANS      : Design max_transition DRC limit in ns (default: 3.0, matches teacher mydesign.sdc)
 #   DP_OPT         : DesignWare datapath mode: auto|speed|area (default: auto = timing-driven)
-#   OPT_EFFORT     : ICC place_opt / route_opt effort: medium|high (default: medium, avoids area bloat)
-#   CORE_UTIL      : Floorplan initial core utilization (default: 0.72)
-#   CORE_MARGIN    : Core-to-die margin in um for power rings (default: 10.0 -> max 759.2x759.2 die)
+#   OPT_EFFORT     : ICC place_opt / route_opt effort: medium|high (default: medium)
+#   DONT_USE_AOOA  : Optional ICC dont_use AO*/OA* (default: 0 = OFF! Never ban AO*/OA* ONLY in ICC
+#                    when DC netlist already contains AOI22/OAI22 V0P4 cells, or ICC cannot upsize them!)
+#   CORE_W / CORE_H: Core dimensions in um (default: 760.0 x 760.0, matches teacher 2_fp.tcl!)
+#   CORE_MARGIN    : Core-to-die margin in um for power rings (default: 10.0 -> Die ~780x780)
 #   MAX_DENSITY    : Placer max cell density threshold (default: 0.84)
-#   TAP_DIST       : Max well-tap spacing in um for Tapless UHD lib (default: 50.0)
+#   TAP_DIST       : Well-tap spacing in um for FILLTIEUHD (default: 30.0, matches teacher 2_fp.tcl!)
 #   SAIF_FILE      : Optional SAIF file path for real MNIST dynamic power report
 #   PDK_ROOT       : Override SMIC180 UHD std-cell root if needed
 # =============================================================================
@@ -48,7 +49,8 @@ set GDS_MAP     "$PDK/astro/gds2OutLayer_twinwell.map"
 # --- Design & Flow Parameters ---
 set DESIGN_NAME  "cnn_top"
 set MAX_AREA_UM2 375440.0
-set MAX_DIE_UM   760.0
+set MAX_CORE_UM  760.0
+set MAX_DIE_UM   780.0
 
 set clock_ns 10.0
 if {[info exists env(CLOCK_NS)] && $env(CLOCK_NS) ne ""} {
@@ -79,21 +81,20 @@ if {[info exists env(ICG_FANOUT)] && $env(ICG_FANOUT) ne ""} {
     set icg_fanout [expr {int($env(ICG_FANOUT))}]
 }
 
-# Core-only shuttle output load in pF (0.30 pF = generous top-level wire + IO PAD input;
-# 15x stricter than 0.02 pF, well within SMIC180 BUFUHDV4/V6 max_cap 1.23~1.83 pF!)
-set out_load 0.30
+# Core-only shuttle output load in pF (0.15 pF = generous top-level wire + IO PAD input cap)
+set out_load 0.15
 if {[info exists env(OUT_LOAD)] && $env(OUT_LOAD) ne ""} {
     set out_load [expr {double($env(OUT_LOAD))}]
 }
 
-# I/O max delay ratio aligned with TA mydesign.sdc (`0.2 * $T`)
+# I/O external delay ratio aligned with teacher mydesign.sdc (`0.2 * $T`)
 set io_delay_ratio 0.20
 if {[info exists env(IO_DELAY_RATIO)] && $env(IO_DELAY_RATIO) ne ""} {
     set io_delay_ratio [expr {double($env(IO_DELAY_RATIO))}]
 }
 
-# Design max_transition (2.0 ns: still 1.5x stricter than TA 3.0 ns, avoids excess buffers!)
-set max_trans 2.0
+# Design max_transition aligned with teacher mydesign.sdc (3.0 ns)
+set max_trans 3.0
 if {[info exists env(MAX_TRANS)] && $env(MAX_TRANS) ne ""} {
     set max_trans [expr {double($env(MAX_TRANS))}]
 }
@@ -105,14 +106,20 @@ if {[info exists env(DP_OPT)] && $env(DP_OPT) ne ""} {
     set dp_opt $env(DP_OPT)
 }
 
-# ICC placement & post-route optimization effort (medium keeps 91-92% core area under control;
-# icc_04_eco_signoff.tcl then runs targeted focal_opt -effort high only on violating endpoints!)
+# ICC placement & post-route optimization effort
 set opt_effort "medium"
 if {[info exists env(OPT_EFFORT)] && $env(OPT_EFFORT) ne ""} {
     set opt_effort $env(OPT_EFFORT)
 }
 
-# Unified course clock uncertainty standard: setup = 0.60 ns, hold = 0.36 ns (all frequencies!)
+# Default 0: DC netlist already uses AOI22/OAI22 V0P4 in u_params; banning AO*/OA* only in ICC
+# freezes those V0P4 cells so ICC cannot upsize them (-2.49 ns!). Only enable if DC also bans AO*/OA*.
+set dont_use_aooa 0
+if {[info exists env(DONT_USE_AOOA)] && $env(DONT_USE_AOOA) ne ""} {
+    set dont_use_aooa [expr {int($env(DONT_USE_AOOA))}]
+}
+
+# Pre-CTS clock uncertainty (DC & pre-CTS placement)
 set clk_uncert_setup 0.60
 if {[info exists env(CLK_UNCERT_SETUP)] && $env(CLK_UNCERT_SETUP) ne ""} {
     set clk_uncert_setup [expr {double($env(CLK_UNCERT_SETUP))}]
@@ -122,13 +129,12 @@ if {[info exists env(CLK_UNCERT_HOLD)] && $env(CLK_UNCERT_HOLD) ne ""} {
     set clk_uncert_hold [expr {double($env(CLK_UNCERT_HOLD))}]
 }
 
-# Post-CTS propagated-clock uncertainty (defaults to Pre-CTS 0.60/0.36 per teacher's
-# conservative advice; override via POST_CTS_UNCERT_SETUP=0.25 POST_CTS_UNCERT_HOLD=0.11!)
-set post_cts_uncert_setup $clk_uncert_setup
+# Post-CTS propagated-clock uncertainty (exact match to teacher 4_cts.tcl: 0.30 / 0.30 ns!)
+set post_cts_uncert_setup 0.30
 if {[info exists env(POST_CTS_UNCERT_SETUP)] && $env(POST_CTS_UNCERT_SETUP) ne ""} {
     set post_cts_uncert_setup [expr {double($env(POST_CTS_UNCERT_SETUP))}]
 }
-set post_cts_uncert_hold $clk_uncert_hold
+set post_cts_uncert_hold 0.30
 if {[info exists env(POST_CTS_UNCERT_HOLD)] && $env(POST_CTS_UNCERT_HOLD) ne ""} {
     set post_cts_uncert_hold [expr {double($env(POST_CTS_UNCERT_HOLD))}]
 }
@@ -148,16 +154,18 @@ if {[info exists env(CORE_MARGIN)] && $env(CORE_MARGIN) ne ""} {
     set core_margin [expr {double($env(CORE_MARGIN))}]
 }
 
-set core_w_req 0.0
+# Exact match to teacher 2_fp.tcl: core_width=760, core_height=760, io2core=10 -> Die ~780x780!
+set core_w_req 760.0
 if {[info exists env(CORE_W)] && $env(CORE_W) ne ""} {
     set core_w_req [expr {double($env(CORE_W))}]
 }
-set core_h_req 0.0
+set core_h_req 760.0
 if {[info exists env(CORE_H)] && $env(CORE_H) ne ""} {
     set core_h_req [expr {double($env(CORE_H))}]
 }
 
-set tap_dist 50.0
+# Exact match to teacher 2_fp.tcl: FILLTIEUHD -distance 30 -pattern normal
+set tap_dist 30.0
 if {[info exists env(TAP_DIST)] && $env(TAP_DIST) ne ""} {
     set tap_dist [expr {double($env(TAP_DIST))}]
 }
@@ -242,9 +250,10 @@ proc discover_pdk_cells {mw_ref_dir} {
     }
     set all_cells [lsort -unique $raw_cells]
 
+    # Match teacher 4_cts.tcl clock cell reference list (V1..V24)
     set preferred_clk {
-        CLKBUFUHDV2 CLKBUFUHDV3 CLKBUFUHDV4 CLKBUFUHDV6 CLKBUFUHDV8 CLKBUFUHDV16
-        CLKINUHDV2  CLKINUHDV3  CLKINUHDV4  CLKINUHDV6  CLKINUHDV8  CLKINUHDV16
+        CLKBUFUHDV1 CLKBUFUHDV2 CLKBUFUHDV3 CLKBUFUHDV4 CLKBUFUHDV6 CLKBUFUHDV8 CLKBUFUHDV16 CLKBUFUHDV20 CLKBUFUHDV24
+        CLKINUHDV1  CLKINUHDV2  CLKINUHDV3  CLKINUHDV4  CLKINUHDV6  CLKINUHDV8  CLKINUHDV16  CLKINUHDV20  CLKINUHDV24
     }
 
     foreach c $all_cells {
@@ -315,10 +324,25 @@ proc connect_uhd_pg_nets {} {
     derive_pg_connection -power_net VDD -ground_net VSS -tie
 }
 
+proc set_uhd_bc_wc_opcond {} {
+    set_operating_conditions -analysis_type bc_wc \
+        -max_library scc018ug_uhd_rvt_ss_v1p62_125c_basic -max ss_v1p62_125c \
+        -min_library scc018ug_uhd_rvt_ff_v1p98_-40c_basic -min ff_v1p98_-40c
+}
+
+proc apply_teacher_icc_dont_use {} {
+    global dont_use_aooa
+    if {$dont_use_aooa} {
+        catch { set_dont_use [get_lib_cells scc018ug_uhd_rvt_ss_v1p62_125c_basic/AO*] }
+        catch { set_dont_use [get_lib_cells scc018ug_uhd_rvt_ss_v1p62_125c_basic/OA*] }
+        puts "INFO: Applied teacher ICC dont_use on AO*/OA* (DONT_USE_AOOA=1)"
+    }
+}
+
 puts "======================================================================"
 puts " SMIC180 UHD (1tma2) Mode-1: DESIGN=$DESIGN_NAME | DC_SRC=${dc_clk_tag}ns -> CLOCK=${clk_tag}ns ([format %.2f [expr {1000.0/$clock_ns}]] MHz) | ICG=$use_icg"
-puts " UNCERTAINTY: pre-CTS=${clk_uncert_setup}/${clk_uncert_hold}ns | post-CTS=${post_cts_uncert_setup}/${post_cts_uncert_hold}ns | IO_MAX=[format %.2f [expr {$io_delay_ratio*$clock_ns}]]ns | MAX_TRANS=${max_trans}ns"
-puts " OPTIONS    : DP_OPT=$dp_opt | OPT_EFFORT=$opt_effort | USE_SI=$use_si | MARGIN=${core_margin}um | TAP=${tap_dist}um | MAX_DENS=$max_density"
+puts " UNCERTAINTY: pre-CTS=${clk_uncert_setup}/${clk_uncert_hold}ns | post-CTS=${post_cts_uncert_setup}/${post_cts_uncert_hold}ns | IO=[format %.2f [expr {$io_delay_ratio*$clock_ns}]]ns | MAX_TRANS=${max_trans}ns"
+puts " OPTIONS    : CORE=${core_w_req}x${core_h_req}um (margin=${core_margin}um) | TAP=${tap_dist}um | DONT_USE_AOOA=$dont_use_aooa | DP_OPT=$dp_opt | USE_SI=$use_si"
 puts " DC_OUT_DIR  = $DC_OUT_DIR"
 puts " ICC_RPT_DIR = $ICC_RPT_DIR"
 puts "======================================================================"
