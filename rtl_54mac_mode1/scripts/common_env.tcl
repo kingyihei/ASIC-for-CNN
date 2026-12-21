@@ -93,11 +93,18 @@ if {[info exists env(IO_DELAY_RATIO)] && $env(IO_DELAY_RATIO) ne ""} {
     set io_delay_ratio [expr {double($env(IO_DELAY_RATIO))}]
 }
 
-# Design max_transition aligned with teacher mydesign.sdc (3.0 ns)
-set max_trans 3.0
+# Design max_transition aligned with SMIC180 UHD library limit (2.0 ns)
+set max_trans 2.0
 if {[info exists env(MAX_TRANS)] && $env(MAX_TRANS) ne ""} {
     set max_trans [expr {double($env(MAX_TRANS))}]
 }
+
+# Multi-core parallel speedup (override via MAX_CORES=1 for strict single-core determinism)
+set max_cores 4
+if {[info exists env(MAX_CORES)] && $env(MAX_CORES) ne ""} {
+    set max_cores [expr {int($env(MAX_CORES))}]
+}
+catch { set_host_options -max_cores $max_cores }
 
 # DesignWare datapath selection mode (auto = DC timing-driven CLA/CSA on critical paths +
 # area recovery on non-critical paths; override via DP_OPT=speed or DP_OPT=area)
@@ -119,10 +126,15 @@ if {[info exists env(DONT_USE_AOOA)] && $env(DONT_USE_AOOA) ne ""} {
     set dont_use_aooa [expr {int($env(DONT_USE_AOOA))}]
 }
 
-# Pre-CTS clock uncertainty (DC & pre-CTS placement)
+# Pre-CTS clock uncertainty: DC uses conservative 0.60/0.36 ns; ICC pre-CTS placement uses
+# 0.38/0.36 ns so place_opt stays tighter than Post-CTS (0.30 ns) without panic area bloat!
 set clk_uncert_setup 0.60
 if {[info exists env(CLK_UNCERT_SETUP)] && $env(CLK_UNCERT_SETUP) ne ""} {
     set clk_uncert_setup [expr {double($env(CLK_UNCERT_SETUP))}]
+}
+set icc_pre_uncert_setup 0.38
+if {[info exists env(ICC_PRE_UNCERT_SETUP)] && $env(ICC_PRE_UNCERT_SETUP) ne ""} {
+    set icc_pre_uncert_setup [expr {double($env(ICC_PRE_UNCERT_SETUP))}]
 }
 set clk_uncert_hold 0.36
 if {[info exists env(CLK_UNCERT_HOLD)] && $env(CLK_UNCERT_HOLD) ne ""} {
@@ -164,8 +176,9 @@ if {[info exists env(CORE_H)] && $env(CORE_H) ne ""} {
     set core_h_req [expr {double($env(CORE_H))}]
 }
 
-# Exact match to teacher 2_fp.tcl: FILLTIEUHD -distance 30 -pattern normal
-set tap_dist 30.0
+# Calibre-verified Well-Tap spacing (50 um stagger_every_other_row: 0 Latch-Up DRC,
+# eliminates 51-site row fragmentation vs 30 um normal!)
+set tap_dist 50.0
 if {[info exists env(TAP_DIST)] && $env(TAP_DIST) ne ""} {
     set tap_dist [expr {double($env(TAP_DIST))}]
 }

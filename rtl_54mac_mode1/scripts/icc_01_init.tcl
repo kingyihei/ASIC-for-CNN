@@ -56,11 +56,12 @@ if {abs($dc_clk_ns - $clock_ns) > 1e-4} {
     set_input_delay  $io_max_dly -clock clk $data_inputs
     set_output_delay $io_max_dly -clock clk [all_outputs]
 }
-set_clock_uncertainty -setup $clk_uncert_setup [get_clocks clk]
-set_clock_uncertainty -hold  $clk_uncert_hold  [get_clocks clk]
+set_clock_uncertainty -setup $icc_pre_uncert_setup [get_clocks clk]
+set_clock_uncertainty -hold  $clk_uncert_hold      [get_clocks clk]
 set_max_transition $max_trans [current_design]
 set_load           $out_load  [all_outputs]
 set_uhd_bc_wc_opcond
+set_app_var enable_recovery_removal_arcs true
 
 # Align with TA opt_ctrl.tcl: 5% early clock derate on Setup + I/O path groups
 set_timing_derate -max -early 0.95

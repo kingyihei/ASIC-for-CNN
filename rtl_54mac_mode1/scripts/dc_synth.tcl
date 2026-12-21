@@ -157,10 +157,18 @@ if {$n_real_rst > 0} {
 catch { remove_attribute [get_lib_cells */DR*UHD*] dont_use }
 catch { remove_attribute [get_lib_cells */DS*UHD*] dont_use }
 
-# --- Clean Netlist Naming & Boundary-Opt Dead Stubs Before Export ---
+# --- Clean Netlist Naming (Verilog + Case-Insensitive LVS Safe!) & Dead Stubs ---
 catch { remove_unconnected_ports -blast_buses [get_cells -hierarchical *] }
 set_fix_multiple_port_nets -all -buffer_constants
 change_names -rules verilog -hierarchy
+if {[catch {
+    define_name_rules lvs_nocase -case_insensitive -type net
+    change_names -rules lvs_nocase -hierarchy
+} name_err]} {
+    puts "WARNING: lvs_nocase rule notice: $name_err"
+} else {
+    puts "INFO: Applied case-insensitive net naming (lvs_nocase) for clean LVS"
+}
 
 # --- Optional Real Switching Activity (SAIF) for Accurate Dynamic Power ---
 if {$saif_file ne "" && [file exists $saif_file]} {

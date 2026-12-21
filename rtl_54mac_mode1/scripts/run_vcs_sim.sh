@@ -45,7 +45,7 @@ fi
 ICC_DIR="${RTL_DIR}/reports/icc_54mac_m1_${CLK_TAG}ns"
 
 TB_FILE="${SCRIPT_DIR}/tb_cnn_top_gate.sv"
-VCS_FLAGS=(-full64 -sverilog -timescale=1ns/1ps "+define+CLK_PERIOD=${CLK_TAG}")
+VCS_FLAGS=(-full64 -sverilog +v2k -timescale=1ns/1ps "+define+CLK_PERIOD=${CLK_TAG}")
 SIM_ARGS=("+VEC_DIR=${VEC_DIR}")
 MAX_FRAMES="${MAX_FRAMES:-100}"
 FAST_ONLY="${FAST_ONLY:-0}"
@@ -71,7 +71,7 @@ case "${MODE}" in
         NETLIST="${DC_DIR}/cnn_top_mapped.v"
         [[ -f "${NETLIST}" ]] || { echo "ERROR: Missing ${NETLIST}"; exit 1; }
         VCS_FLAGS+=(+nospecify +notimingchecks +delay_mode_zero)
-        SRC_FILES=("${STD_VERILOG}" "${NETLIST}" "${TB_FILE}")
+        SRC_FILES=(-v "${STD_VERILOG}" "${NETLIST}" "${TB_FILE}")
         ;;
     saif)
         NETLIST="${DC_DIR}/cnn_top_mapped.v"
@@ -80,7 +80,7 @@ case "${MODE}" in
         MAX_FRAMES="${MAX_FRAMES:-20}"
         FAST_ONLY=1
         VCS_FLAGS+=(+nospecify +notimingchecks +delay_mode_zero)
-        SRC_FILES=("${STD_VERILOG}" "${NETLIST}" "${TB_FILE}")
+        SRC_FILES=(-v "${STD_VERILOG}" "${NETLIST}" "${TB_FILE}")
         ;;
     postroute)
         NETLIST="${ICC_DIR}/cnn_top_postroute.v"
@@ -89,8 +89,8 @@ case "${MODE}" in
         [[ -f "${SDF_FILE}" ]] || { echo "ERROR: Missing ${SDF_FILE}"; exit 1; }
         NEG_VERILOG="${PDK}/verilog/scc018ug_uhd_rvt_neg.v"
         [[ -f "${NEG_VERILOG}" ]] && POST_STD_V="${NEG_VERILOG}" || POST_STD_V="${STD_VERILOG}"
-        VCS_FLAGS+=(+neg_tchk -negdelay -sdf "max:tb_cnn_top.dut:${SDF_FILE}")
-        SRC_FILES=("${POST_STD_V}" "${NETLIST}" "${TB_FILE}")
+        VCS_FLAGS+=(+delay_mode_path -diag=sdf:verbose +sdfverbose +neg_tchk -negdelay -sdf "max:tb_cnn_top.dut:${SDF_FILE}")
+        SRC_FILES=(-v "${POST_STD_V}" "${NETLIST}" "${TB_FILE}")
         ;;
     postroute_min)
         NETLIST="${ICC_DIR}/cnn_top_postroute.v"
@@ -99,8 +99,8 @@ case "${MODE}" in
         [[ -f "${SDF_FILE}" ]] || { echo "ERROR: Missing ${SDF_FILE}"; exit 1; }
         NEG_VERILOG="${PDK}/verilog/scc018ug_uhd_rvt_neg.v"
         [[ -f "${NEG_VERILOG}" ]] && POST_STD_V="${NEG_VERILOG}" || POST_STD_V="${STD_VERILOG}"
-        VCS_FLAGS+=(+neg_tchk -negdelay -sdf "min:tb_cnn_top.dut:${SDF_FILE}")
-        SRC_FILES=("${POST_STD_V}" "${NETLIST}" "${TB_FILE}")
+        VCS_FLAGS+=(+delay_mode_path -diag=sdf:verbose +sdfverbose +neg_tchk -negdelay -sdf "min:tb_cnn_top.dut:${SDF_FILE}")
+        SRC_FILES=(-v "${POST_STD_V}" "${NETLIST}" "${TB_FILE}")
         ;;
     postroute_all)
         echo "=== Running BOTH Post-Route SS (MAX) and FF (MIN) SDF Simulations ==="
@@ -127,10 +127,15 @@ echo " WorkDir : ${SIM_WORK}"
 echo "======================================================================"
 
 cd "${SIM_WORK}"
+rm -f sdfAnnotateInfo
 vcs "${VCS_FLAGS[@]}" -o simv "${SRC_FILES[@]}" -l "${LOG_DIR}/vcs_compile_${MODE}_${CLK_TAG}ns.log"
 if [[ "${MODE}" == "postroute" || "${MODE}" == "postroute_min" ]]; then
     echo "=== SDF Back-Annotation Summary (${MODE}) ==="
     grep -E "SDF file:|Total errors:|Total warnings:" "${LOG_DIR}/vcs_compile_${MODE}_${CLK_TAG}ns.log" | tail -n 6 || true
+    if [[ -f sdfAnnotateInfo ]]; then
+        echo "=== sdfAnnotateInfo (${MODE}) ==="
+        head -n 36 sdfAnnotateInfo
+    fi
 fi
 ./simv "${SIM_ARGS[@]}" -l "${LOG_DIR}/vcs_run_${MODE}_${CLK_TAG}ns.log"
 

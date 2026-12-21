@@ -19,7 +19,7 @@ set_app_var target_library [list $SS_LIB]
 set_app_var link_library   [list "*" $SS_LIB]
 set_min_library $SS_LIB -min_version $FF_LIB
 
-set eco_margin 0.16
+set eco_margin 0.12
 if {[info exists env(ECO_MARGIN)] && $env(ECO_MARGIN) ne ""} {
     set eco_margin [expr {double($env(ECO_MARGIN))}]
 }
@@ -51,18 +51,17 @@ foreach tc [concat $pdk(tie_hi) $pdk(tie_lo)] {
     }
 }
 
-# Unlock compact DEL1*/DEL2* ONLY (keep giant DEL4* disabled!)
-foreach dc $pdk(delay) {
-    if {![regexp -nocase {^DEL4} $dc]} {
-        catch {
-            set_attribute [get_lib_cells */$dc] dont_use   false
-            set_attribute [get_lib_cells */$dc] dont_touch false
-        }
+# Unlock compact DEL1*/DEL2* across BOTH SS and FF libs (keep giant DEL4* disabled!)
+foreach_in_collection c [get_lib_cells -quiet */DEL*] {
+    set cname [get_attribute $c name]
+    if {![regexp -nocase {^DEL4} $cname]} {
+        catch { set_attribute $c dont_use   false }
+        catch { set_attribute $c dont_touch false }
     }
 }
 
-# Remove stdcell fillers to open clean sites for tiny ECO sizing & hold cells
-puts "=== (ECO Step 1) Removing fillers & setting propagated Post-CTS constraints ==="
+# Remove any old fillers to open clean sites before DFM spread/widen & ECO polish
+puts "=== (Finish Step 1) Setting Post-CTS signoff constraints & pure layer-hopping antenna ==="
 catch { remove_stdcell_filler -stdcell }
 connect_uhd_pg_nets
 
@@ -72,6 +71,8 @@ set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
 set_max_transition $max_trans [current_design]
 set_uhd_bc_wc_opcond
 set_app_var timing_remove_clock_reconvergence_pessimism true
+set_app_var enable_recovery_removal_arcs true
+set_auto_disable_drc_nets -constant false
 set_timing_derate -max -early 0.95
 group_path -name INPUTS  -from [all_inputs]
 group_path -name OUTPUTS -to   [all_outputs]
@@ -90,43 +91,31 @@ set_fix_hold [all_clocks]
 set_route_zrt_common_options \
     -connect_floating_shapes true \
     -post_detail_route_redundant_via_insertion medium
-set_route_zrt_detail_options -antenna true -optimize_wire_via_effort_level medium
-if {[llength $pdk(antenna)] > 0} {
-    set ant_cell [lindex $pdk(antenna) 0]
-    set_route_zrt_detail_options \
-        -insert_diodes_during_routing true \
-        -diode_libcell_names [list $ant_cell]
-}
+set_route_zrt_detail_options \
+    -antenna true \
+    -insert_diodes_during_routing false \
+    -optimize_wire_via_effort_level medium
 
-# Targeted ECO Pass 1: Over-constrained focal_opt + route_opt (+$eco_margin ns margin)
-puts "=== (ECO Step 2) Post-Route ECO Setup (+${eco_margin}ns) + Hold + DRC closure ==="
+# Step 2: DFM Critical Area Reduction (spread + widen while sites are open!)
+puts "=== (Finish Step 2) DFM spread/widen + over-constrained size_only ECO (+${eco_margin}ns) ==="
+spread_zrt_wires
+widen_zrt_wires
+
 set eco_setup_uncert [expr {$post_cts_uncert_setup + $eco_margin}]
-set_clock_uncertainty -setup $eco_setup_uncert [get_clocks clk]
+set_clock_uncertainty -setup $eco_setup_uncert      [get_clocks clk]
+set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
 extract_rc -coupling_cap
 if {$use_si} {
-    catch { route_opt -incremental -effort high -xtalk_reduction }
-    route_zrt_detail -incremental true -initial_drc_from_input true
-    extract_rc -coupling_cap
-}
-catch { focal_opt -drc_nets all -effort high }
-catch { focal_opt -setup_endpoints all -effort high }
-catch { focal_opt -hold_endpoints  all -effort high }
-route_zrt_detail -incremental true -initial_drc_from_input true
-
-# Targeted ECO Pass 2: Incremental polish
-puts "=== (ECO Step 3) Incremental Zroute & Setup/Hold/DRC polish ==="
-extract_rc -coupling_cap
-if {$use_si} {
-    catch { route_opt -incremental -effort high -xtalk_reduction -size_only }
+    route_opt -incremental -effort high -xtalk_reduction -size_only
 } else {
-    catch { route_opt -incremental -effort high -size_only }
+    route_opt -incremental -effort high -size_only
 }
 catch { focal_opt -drc_nets all -effort high }
 catch { focal_opt -setup_endpoints all -effort high }
-catch { focal_opt -hold_endpoints  all -effort high }
-route_zrt_detail -incremental true -initial_drc_from_input true
+route_zrt_eco
+route_zrt_detail -incremental true
 
-# Restore exact official Post-CTS uncertainty (0.60 / 0.36 ns) before final signoff STA!
+# Restore exact official Post-CTS uncertainty (0.30 / 0.30 ns) before final signoff STA!
 set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
 
@@ -135,31 +124,14 @@ if {[file exists [file join $ICC_RPT_DIR 05_postroute_qor.rpt]] && ![file exists
     catch { file copy -force [file join $ICC_RPT_DIR 05_postroute_qor.rpt] [file join $ICC_RPT_DIR 05_pre_eco_qor.rpt] }
 }
 
-# Re-insert Decap (-cell_with_metal ONLY) and Standard-Cell Fillers safely separated
-puts "=== (ECO Step 4) Re-inserting Decaps/Fillers, PG Rails & final DRC cleanup ==="
-if {[llength $pdk(decap)] > 0} {
-    catch {
-        insert_stdcell_filler \
-            -cell_with_metal $pdk(decap) \
-            -connect_to_power VDD \
-            -connect_to_ground VSS
-    }
-}
-if {[llength $pdk(filler)] > 0} {
-    if {[catch {
-        insert_stdcell_filler \
-            -cell_with_metal $pdk(filler) \
-            -connect_to_power VDD \
-            -connect_to_ground VSS
-    } f_err1]} {
-        catch {
-            insert_stdcell_filler \
-                -cell_without_metal $pdk(filler) \
-                -connect_to_power VDD \
-                -connect_to_ground VSS
-        }
-    }
-}
+# Step 3: Insert Pure F_FILLUHD32..1 ONLY (NO FDCAPUHD metal decaps!) + Redundant Vias
+puts "=== (Finish Step 3) Pure F_FILLUHD fillers, PG Rails, Redundant Vias & DRC cleanup ==="
+set pure_fillers "F_FILLUHD32 F_FILLUHD16 F_FILLUHD8 F_FILLUHD4 F_FILLUHD2 F_FILLUHD1"
+insert_stdcell_filler \
+    -respect_keepout \
+    -cell_with_metal $pure_fillers \
+    -connect_to_power VDD \
+    -connect_to_ground VSS
 connect_uhd_pg_nets
 catch {
     preroute_standard_cells \
@@ -172,10 +144,14 @@ catch {
         -do_not_route_over_macros
 }
 connect_uhd_pg_nets
-catch { route_zrt_detail -incremental true -initial_drc_from_input true }
+insert_zrt_redundant_vias -effort medium
+route_zrt_detail -incremental true
+connect_uhd_pg_nets
 
-# Final Verilog Naming -> SI-Aware RC Extraction -> Signoff STA & Exports
-puts "=== (ECO Step 5) Verilog Naming, SI-Aware Extraction, Signoff STA & Exports ==="
+# Step 4: Case-Insensitive LVS Naming -> RC Extraction -> Signoff STA & Final IR-Drop
+puts "=== (Finish Step 4) Case-Safe LVS Naming, Extraction, Signoff STA, IR-Drop & Exports ==="
+define_name_rules lvs_nocase -case_insensitive -type net
+change_names -rules lvs_nocase -hierarchy
 change_names -rules verilog -hierarchy
 extract_rc -coupling_cap
 
@@ -215,11 +191,24 @@ catch {
     redirect -file [file join $ICC_RPT_DIR 05_lvs_strict.rpt]       { verify_lvs -ignore_floating_port }
 }
 redirect -file [file join $ICC_RPT_DIR 05_pg_verify.rpt]            { verify_pg_nets }
+redirect -file [file join $ICC_RPT_DIR 06_route_physical.rpt]       { report_design_physical -route }
 
-write_verilog -no_physical_only_cells \
+catch {
+    analyze_fp_rail \
+        -nets {VDD VSS} \
+        -voltage_supply 1.62 \
+        -power_budget 30 \
+        -use_pins_as_pads \
+        -output_directory [file join $ICC_RPT_DIR pna_macro_final]
+}
+
+write_verilog -no_physical_only_cells -supply_statement none \
     [file join $ICC_RPT_DIR cnn_top_postroute.v]
 
-write_verilog -pg -no_corner_pad_cells -no_pad_filler_cells \
+write_verilog -diode_ports -pg -no_physical_only_cells \
+    [file join $ICC_RPT_DIR cnn_top_lvs.v]
+
+write_verilog -pg -no_core_filler_cells -no_pad_filler_cells -no_corner_pad_cells \
     [file join $ICC_RPT_DIR cnn_top_postroute_pg.v]
 
 set raw_sdf [file join $ICC_RPT_DIR cnn_top_postroute_raw.sdf]
@@ -230,7 +219,7 @@ set fin  [open $raw_sdf r]
 set fout [open $vcs_sdf w]
 set cond_fixed 0
 while {[gets $fin line] >= 0} {
-    if {[string first "(COND " $line] >= 0} {
+    if {[regexp {\( *COND } $line]} {
         set n1 [regsub -all {===} $line {==} line]
         set n2 [regsub -all {!==} $line {!=} line]
         if {$n1 > 0 || $n2 > 0} { incr cond_fixed }
@@ -248,21 +237,30 @@ write_sdc [file join $ICC_RPT_DIR cnn_top_postroute.sdc]
 write_def -output [file join $ICC_RPT_DIR cnn_top_postroute.def]
 
 save_mw_cel -as $eco_to_cel
+catch { remove_mw_cel -all_versions $DESIGN_NAME }
+save_mw_cel -as $DESIGN_NAME
 
-# Export GDSII stream-out using official SMIC180 twinwell layer map (same as TA's map!)
+# Export GDSII stream-out with teacher's full tape-out options (Top Cell = cnn_top, no -flatten_via)
 if {[file exists $GDS_MAP]} {
     set gds_out [file join $ICC_RPT_DIR cnn_top.gds]
     if {[catch {
         set_write_stream_options \
+            -child_depth 255 \
             -map_layer $GDS_MAP \
-            -child_depth 20 \
-            -flatten_via \
-            -output_pin {text geometry}
-        write_stream -format gds -cells [list $eco_to_cel] $gds_out
+            -output_filling fill \
+            -output_outdated_fill \
+            -keep_data_type \
+            -max_name_length 255 \
+            -output_net_name_as_property 1 \
+            -output_instance_name_as_property 1 \
+            -output_pin {geometry text} \
+            -output_polygon_pin \
+            -output_design_intent
+        write_stream -format gds -cells [list $DESIGN_NAME] $gds_out
     } gds_err]} {
         puts "WARNING: GDSII write_stream notice: $gds_err"
     } else {
-        puts "INFO: Exported signoff GDSII layout -> $gds_out"
+        puts "INFO: Exported signoff GDSII layout (Top=$DESIGN_NAME) -> $gds_out"
     }
 }
 

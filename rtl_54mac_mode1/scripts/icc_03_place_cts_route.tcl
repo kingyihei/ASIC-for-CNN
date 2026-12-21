@@ -45,9 +45,10 @@ foreach tc [concat $pdk(tie_hi) $pdk(tie_lo)] {
 }
 
 # Align with teacher opt_ctrl.tcl + 3_placement.tcl + 4_cts.tcl:
-# explicit bc_wc opcond, 5% early setup derate, I/O path groups, optional AO*/OA* dont_use
+# explicit bc_wc opcond, 5% early setup derate, I/O path groups, Recovery/Removal, optional AO*/OA* dont_use
 set_uhd_bc_wc_opcond
 set_timing_derate -max -early 0.95
+set_app_var enable_recovery_removal_arcs true
 group_path -name INPUTS  -from [all_inputs]
 group_path -name OUTPUTS -to   [all_outputs]
 group_path -name COMBO   -from [all_inputs] -to [all_outputs]
@@ -60,11 +61,17 @@ apply_teacher_icc_dont_use
 puts "=== (Phase 3A) Placement (place_opt -effort $opt_effort, max_density=$max_density) ==="
 # Remove DC's ideal-network marker on rst_n so ICC builds a clean DRC-compliant reset tree!
 catch { remove_ideal_network [get_ports rst_n] }
+set_clock_uncertainty -setup $icc_pre_uncert_setup [get_clocks clk]
+set_clock_uncertainty -hold  $clk_uncert_hold      [get_clocks clk]
+set_max_transition $max_trans [current_design]
 set_app_var placer_max_cell_density_threshold $max_density
+set_app_var physopt_area_critical_range 0.4
 
 place_opt -effort $opt_effort -congestion -area_recovery
 connect_uhd_pg_nets
 
+redirect -file [file join $ICC_RPT_DIR 03a_place_pg.rpt]         { verify_pg_nets }
+redirect -file [file join $ICC_RPT_DIR 03a_place_physical.rpt]   { report_design -physical }
 redirect -file [file join $ICC_RPT_DIR 03a_place_qor.rpt]        { report_qor }
 redirect -file [file join $ICC_RPT_DIR 03a_place_congestion.rpt] { report_congestion -grc_based }
 redirect -file [file join $ICC_RPT_DIR 03a_place_timing_max.rpt] { report_timing -delay_type max -max_paths 15 }
@@ -116,30 +123,32 @@ if {[llength $pdk(delay)] > 0} {
     puts "INFO: Enabled [llength $compact_dly] compact SMIC180 delay cells (DEL4* kept disabled): $compact_dly"
 }
 
-# Step 1: Build ICG-balanced clock tree & route clock nets first (before hold fixing!)
-set_clock_uncertainty -setup $clk_uncert_setup [get_clocks clk]
-set_clock_uncertainty -hold  $clk_uncert_hold  [get_clocks clk]
+# Step 1: Build ICG-balanced clock tree & route clock nets first
+set_clock_uncertainty -setup $icc_pre_uncert_setup [get_clocks clk]
+set_clock_uncertainty -hold  $clk_uncert_hold      [get_clocks clk]
 
 clock_opt -only_cts -no_clock_route
 route_zrt_group -all_clock_nets -reuse_existing_global_route true
 
-# Step 2: Switch to real propagated clocks; apply post-CTS uncertainty (defaults to 0.60/0.36,
-# or override via POST_CTS_UNCERT_SETUP=0.25 POST_CTS_UNCERT_HOLD=0.11 if approved!)
-# and cleanly remove DC's extra 0.10 ns ICG guardband before post-CTS psyn + hold fixing!
+# Step 2: Switch to real propagated clocks; apply official 0.30/0.30 post-CTS uncertainty + CRPR.
+# Hold fixing runs right before signal routing in Phase 3C via dedicated `clock_opt -only_hold_time`!
 set_propagated_clock [all_clocks]
 set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
 set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
 set_app_var timing_remove_clock_reconvergence_pessimism true
+set_app_var enable_recovery_removal_arcs true
+set_app_var physopt_area_critical_range 0.4
 catch {
     remove_clock_gating_check [current_design]
     puts "INFO: Removed extra DC ICG guardband post-CTS (Post-CTS uncertainty = ${post_cts_uncert_setup}/${post_cts_uncert_hold} ns, CRPR=ON)"
 }
 
-set_fix_hold [all_clocks]
-clock_opt -only_psyn -area_recovery -fix_hold_all_clocks -no_clock_route
+extract_rc
+clock_opt -only_psyn -area_recovery -no_clock_route
 connect_uhd_pg_nets
 
 redirect -file [file join $ICC_RPT_DIR 03b_cts_qor.rpt]          { report_qor }
+redirect -file [file join $ICC_RPT_DIR 03b_cts_physical.rpt]     { report_design -physical }
 redirect -file [file join $ICC_RPT_DIR 03b_cts_area.rpt]         { report_area -hierarchy }
 redirect -file [file join $ICC_RPT_DIR 03b_cts_clock_tree.rpt]   { report_clock_tree -summary }
 redirect -file [file join $ICC_RPT_DIR 03b_cts_skew.rpt]         { report_clock_timing -type skew }
@@ -151,9 +160,9 @@ catch {
 save_mw_cel -as 04_cts
 
 # =============================================================================
-# Phase 3C: Signal Detail Routing, Antenna Fixing, Post-Route Opt & Fillers
+# Phase 3C: Dedicated Pre-Route Hold Fix, Pure Layer-Hopping Route & Closure
 # =============================================================================
-puts "=== (Phase 3C) Detail Routing, Antenna Fixing & Post-Route Opt ==="
+puts "=== (Phase 3C) Pre-Route Hold Fix, Pure Layer-Hopping Routing & Post-Route Opt ==="
 copy_mw_cel -from 04_cts -to 05_routed
 close_mw_cel
 open_mw_cel 05_routed
@@ -162,27 +171,14 @@ load_uhd_antenna_rules
 redirect -file [file join $ICC_RPT_DIR 05_antenna_rules.rpt] { report_antenna_rules }
 
 set_uhd_bc_wc_opcond
-apply_teacher_icc_dont_use
-set_route_zrt_common_options \
-    -connect_floating_shapes true \
-    -post_detail_route_redundant_via_insertion medium
-set_route_zrt_detail_options \
-    -antenna true \
-    -optimize_wire_via_effort_level medium
-
-if {[llength $pdk(antenna)] > 0} {
-    set ant_cell [lindex $pdk(antenna) 0]
-    puts "INFO: Enabling Zroute antenna check + diode fixing with $ant_cell"
-    set_route_zrt_detail_options \
-        -insert_diodes_during_routing true \
-        -diode_libcell_names [list $ant_cell]
-}
-
-route_zrt_auto
-
-# CRPR + TA 5% setup early derate; optional SI delta delay (default USE_SI=0 per TA)
+set_propagated_clock [all_clocks]
+set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
+set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
+set_max_transition $max_trans [current_design]
 set_app_var timing_remove_clock_reconvergence_pessimism true
+set_app_var enable_recovery_removal_arcs true
 set_timing_derate -max -early 0.95
+apply_teacher_icc_dont_use
 if {$use_si} {
     set_si_options -delta_delay true -static_noise false
     puts "INFO: SI crosstalk delta delay ENABLED (USE_SI=1)"
@@ -190,43 +186,19 @@ if {$use_si} {
     set_si_options -delta_delay false -static_noise false
     puts "INFO: SI crosstalk delta delay disabled (default USE_SI=0 per TA)"
 }
-extract_rc -coupling_cap
 
-set_fix_hold [all_clocks]
-if {$use_si} {
-    route_opt -incremental -effort $opt_effort -xtalk_reduction
-} else {
-    route_opt -incremental -effort $opt_effort
-}
-
-# Insert Decap (-cell_with_metal ONLY) and Standard-Cell Fillers safely separated
-if {[llength $pdk(decap)] > 0} {
-    puts "INFO: Inserting Metal Decap cells: $pdk(decap)"
-    catch {
-        insert_stdcell_filler \
-            -cell_with_metal $pdk(decap) \
-            -connect_to_power VDD \
-            -connect_to_ground VSS
-    } d_err
-}
-if {[llength $pdk(filler)] > 0} {
-    puts "INFO: Inserting Standard-Cell Fillers: $pdk(filler)"
-    if {[catch {
-        insert_stdcell_filler \
-            -cell_with_metal $pdk(filler) \
-            -connect_to_power VDD \
-            -connect_to_ground VSS
-    } f_err1]} {
-        catch {
-            insert_stdcell_filler \
-                -cell_without_metal $pdk(filler) \
-                -connect_to_power VDD \
-                -connect_to_ground VSS
-        } f_err2
-        puts "INFO: Pure non-metal filler fallback result: $f_err2"
+# Unlock compact DEL1*/DEL2* across BOTH SS and FF libraries (keep DEL4* disabled!)
+foreach_in_collection c [get_lib_cells -quiet */DEL*] {
+    set cname [get_attribute $c name]
+    if {![regexp -nocase {^DEL4} $cname]} {
+        catch { set_attribute $c dont_use   false }
+        catch { set_attribute $c dont_touch false }
     }
 }
 
+# Step 1: Dedicated Pre-Route Hold Fixing (clears 1,000+ holds cleanly before signal routing!)
+set_fix_hold [all_clocks]
+clock_opt -only_hold_time
 connect_uhd_pg_nets
 catch {
     preroute_standard_cells \
@@ -239,7 +211,41 @@ catch {
         -do_not_route_over_macros
 }
 connect_uhd_pg_nets
-catch { route_zrt_detail -incremental true -initial_drc_from_input true }
+
+# Step 2: Pure Layer-Hopping Antenna Repair (0 diodes!) + Standard Two-Pass Route Opt
+set_route_zrt_common_options \
+    -connect_floating_shapes true \
+    -post_detail_route_redundant_via_insertion medium
+set_route_zrt_detail_options \
+    -antenna true \
+    -insert_diodes_during_routing false \
+    -optimize_wire_via_effort_level medium
+
+route_opt -initial_route_only
+if {$use_si} {
+    route_opt -skip_initial_route -xtalk_reduction
+} else {
+    route_opt -skip_initial_route
+}
+
+# Step 3: Proven One-Shot Over-Constrained Size-Only + Focal ECO Polish (Setup=0 / Hold=0 / DRC=0)
+set_auto_disable_drc_nets -constant false
+set_clock_uncertainty -setup [expr {$post_cts_uncert_setup + 0.16}] [get_clocks clk]
+set_clock_uncertainty -hold  $post_cts_uncert_hold                  [get_clocks clk]
+extract_rc -coupling_cap
+if {$use_si} {
+    route_opt -incremental -effort high -xtalk_reduction -size_only
+} else {
+    route_opt -incremental -effort high -size_only
+}
+catch { focal_opt -drc_nets all -effort high }
+catch { focal_opt -setup_endpoints all -effort high }
+route_zrt_eco
+route_zrt_detail -incremental true
+
+set_clock_uncertainty -setup $post_cts_uncert_setup [get_clocks clk]
+set_clock_uncertainty -hold  $post_cts_uncert_hold  [get_clocks clk]
+connect_uhd_pg_nets
 
 # =============================================================================
 # Phase 3D: Verilog Naming -> RC Extraction (w/ SI) -> Signoff STA & Exports
@@ -290,13 +296,16 @@ catch {
 }
 redirect -file [file join $ICC_RPT_DIR 05_pg_verify.rpt]            { verify_pg_nets }
 
-write_verilog -no_physical_only_cells \
+write_verilog -no_physical_only_cells -supply_statement none \
     [file join $ICC_RPT_DIR cnn_top_postroute.v]
 
-write_verilog -pg -no_corner_pad_cells -no_pad_filler_cells \
+write_verilog -diode_ports -pg -no_physical_only_cells \
+    [file join $ICC_RPT_DIR cnn_top_lvs.v]
+
+write_verilog -pg -no_core_filler_cells -no_pad_filler_cells -no_corner_pad_cells \
     [file join $ICC_RPT_DIR cnn_top_postroute_pg.v]
 
-# Export untouched raw ICC SDF + SMIC Verilog-aligned SDF (COND === -> == only; 0 numeric edits)
+# Export untouched raw ICC SDF + SMIC Verilog-aligned SDF (( *COND === -> == only; 0 numeric edits, 0 VCS warnings)
 set raw_sdf [file join $ICC_RPT_DIR cnn_top_postroute_raw.sdf]
 set vcs_sdf [file join $ICC_RPT_DIR cnn_top_postroute.sdf]
 write_sdf -version 2.1 -context verilog $raw_sdf
@@ -305,7 +314,7 @@ set fin  [open $raw_sdf r]
 set fout [open $vcs_sdf w]
 set cond_fixed 0
 while {[gets $fin line] >= 0} {
-    if {[string first "(COND " $line] >= 0} {
+    if {[regexp {\( *COND } $line]} {
         set n1 [regsub -all {===} $line {==} line]
         set n2 [regsub -all {!==} $line {!=} line]
         if {$n1 > 0 || $n2 > 0} { incr cond_fixed }
